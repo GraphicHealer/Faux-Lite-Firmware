@@ -98,6 +98,9 @@ volatile bool githubNetTaskRunning = false;
 String githubCheckResult = ""; // JSON of last update check; "" while pending
 unsigned long rebootAtMs = 0;  // deferred reboot so HTTP responses flush first
 String netOtaStatus = "idle";
+volatile size_t netOtaWritten = 0;
+volatile size_t netOtaTotal = 0;
+size_t githubFeedSize = 0;
 String lastGithubError = ""; // details of the last failed GitHub API call
 
 // Scheduled auto-update: check GitHub once daily at a configured minute-of-day
@@ -2046,19 +2049,34 @@ void setupWebServer()
             s.className = 'status success'; s.style.display = 'block';
             s.textContent = 'Downloading & flashing - device will reboot. Do not unplug!';
             try { await fetch('/api/update/github', { method: 'POST' }); } catch (e) {}
+            const progress = document.getElementById('otaProgress');
+            const bar = document.getElementById('progressBar');
             const poll = setInterval(async () => {
                 try {
                     const r = await fetch('/api/update/status');
                     const j = await r.json();
                     s.textContent = 'Status: ' + j.status;
+                    if (j.status.startsWith('downloading')) {
+                        progress.style.display = 'block';
+                        if (j.total > 0) {
+                            const pct = Math.floor(j.written * 100 / j.total);
+                            bar.style.width = pct + '%';
+                            bar.textContent = pct + '% (' + Math.floor(j.written / 1024) + ' KB)';
+                        } else {
+                            bar.style.width = '100%';
+                            bar.textContent = Math.floor(j.written / 1024) + ' KB';
+                        }
+                    }
                     if (j.status.startsWith('done')) {
                         clearInterval(poll);
+                        bar.style.width = '100%';
                         waitForDeviceAndFinish();
                     } else if (j.status.startsWith('failed') || j.status === 'up to date') {
                         clearInterval(poll);
+                        progress.style.display = 'none';
                     }
                 } catch (e) { /* device rebooting */ }
-            }, 3000);
+            }, 1000);
         }
 
         document.getElementById('otaForm').addEventListener('submit', async (e) => {
@@ -2494,7 +2512,8 @@ void setupWebServer()
     // GitHub OTA progress/result, polled by the settings page
     server.on("/api/update/status", HTTP_GET, [](AsyncWebServerRequest *request)
               {
-        String response = "{\"status\":\"" + netOtaStatus + "\",\"check\":" +
+        String response = "{\"status\":\"" + netOtaStatus + "\",\"written\":" + String(netOtaWritten) +
+                          ",\"total\":" + String(netOtaTotal) + ",\"check\":" +
                           (githubCheckResult.isEmpty() ? String("null") : githubCheckResult) + "}";
         request->send(200, "application/json", response); });
 
@@ -2739,6 +2758,7 @@ String githubLatestTag()
         Serial.printf("Update JSON parse failed: %s\n", err.c_str());
         return "";
     }
+    githubFeedSize = doc["size"] | 0;
     return doc["version"].as<String>();
 }
 
@@ -2850,7 +2870,12 @@ bool githubDownloadAndFlash(const String &version)
                       millis() - t0, pb,
                       pb == 0xE9 ? "image magic" : pb == -1 ? "EMPTY" : pb == '<' ? "HTML?" : pb == 0x1F ? "gzip?" : "unexpected");
 
-        if (!Update.begin(len > 0 ? len : UPDATE_SIZE_UNKNOWN))
+        // Expected size: Content-Length if present, else the feed's size
+        // field. Passing it to begin() lets end() verify the full image -
+        // UPDATE_SIZE_UNKNOWN makes end() fail on a partially-filled
+        // partition (remaining() > 0).
+        size_t expect = len > 0 ? (size_t)len : githubFeedSize;
+        if (!Update.begin(expect ? expect : UPDATE_SIZE_UNKNOWN))
         {
             netOtaStatus = "Update.begin failed";
             http.end();
@@ -2858,21 +2883,28 @@ bool githubDownloadAndFlash(const String &version)
         }
         stream->setTimeout(60000); // cold-cache bytes can be slow
 
+        netOtaWritten = 0;
+        netOtaTotal = expect;
+        Update.onProgress([](size_t done, size_t /*total*/)
+                          { netOtaWritten = done; });
+
         size_t written;
         if (te == "chunked")
             written = otaWriteChunked(stream);
         else
             written = Update.writeStream(*stream);
 
-        bool ok = Update.end() && (len <= 0 || written == (size_t)len);
+        bool ok = Update.end(!expect) && (!expect || written == expect);
+        String err = Update.errorString();
         http.end();
         if (ok)
         {
             netOtaStatus = "done - rebooting";
             return true;
         }
-        netOtaStatus = "flash failed (" + String(written) + "/" + String(len) + ")";
-        Serial.printf("OTA download attempt %d: wrote %u/%d\n", attempt, (unsigned)written, len);
+        netOtaStatus = "flash failed (" + String(written) + "/" + String(expect) + "): " + err;
+        Serial.printf("OTA download attempt %d: wrote %u/%u err=%s\n",
+                      attempt, (unsigned)written, (unsigned)expect, err.c_str());
         Update.abort();
         delay(2000);
     }
