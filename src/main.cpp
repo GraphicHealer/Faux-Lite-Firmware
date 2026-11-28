@@ -92,6 +92,8 @@ String userGraphics[26];
 
 // GitHub OTA state - the download/flash runs in loop(), not the async handler
 bool githubOtaPending = false;
+bool githubCheckPending = false;
+String githubCheckResult = ""; // JSON of last update check; "" while pending
 String netOtaStatus = "idle";
 String lastGithubError = ""; // details of the last failed GitHub API call
 
@@ -250,11 +252,30 @@ void loop()
     // Queued messages run natively on the sign - only schedules need checking
     checkSchedules();
 
-    // GitHub OTA runs here, not inside the async web handler
+    // GitHub OTA + release checks run here, not inside the async web handler -
+    // a blocking TLS handshake inside the AsyncTCP task is unreliable
     if (githubOtaPending)
     {
         githubOtaPending = false;
         performGithubUpdate();
+    }
+
+    if (githubCheckPending)
+    {
+        githubCheckPending = false;
+        String tag = githubLatestTag();
+        if (tag.isEmpty())
+        {
+            githubCheckResult = "{\"error\":\"GitHub check failed: " + lastGithubError + "\"}";
+        }
+        else
+        {
+            String cur = tag;
+            if (cur.startsWith("v") || cur.startsWith("V"))
+                cur.remove(0, 1);
+            githubCheckResult = "{\"current\":\"" FW_VERSION "\",\"latest\":\"" + tag +
+                                "\",\"updateAvailable\":" + String(cur != FW_VERSION ? "true" : "false") + "}";
+        }
     }
 
     delay(10);
@@ -2006,16 +2027,24 @@ void setupWebServer()
             s.className = 'status success'; s.style.display = 'block';
             s.textContent = 'Checking GitHub...';
             try {
-                const r = await fetch('/api/update/check', { method: 'POST' });
-                const j = await r.json();
-                if (!r.ok) { s.className = 'status error'; s.textContent = j.error || 'Check failed'; return; }
-                if (j.updateAvailable) {
-                    s.textContent = 'Update available: ' + j.latest + ' (you have ' + j.current + ')';
-                    document.getElementById('ghApplyBtn').style.display = 'inline-block';
-                } else {
-                    s.textContent = 'Up to date (' + j.latest + ')';
-                    document.getElementById('ghApplyBtn').style.display = 'none';
+                await fetch('/api/update/check', { method: 'POST' });
+                // Check runs in the main loop - poll status until it lands
+                for (let i = 0; i < 45; i++) {
+                    await new Promise(r => setTimeout(r, 500));
+                    const r = await fetch('/api/update/status');
+                    const j = await r.json();
+                    if (!j.check) continue;
+                    if (j.check.error) { s.className = 'status error'; s.textContent = j.check.error; return; }
+                    if (j.check.updateAvailable) {
+                        s.textContent = 'Update available: ' + j.check.latest + ' (you have ' + j.check.current + ')';
+                        document.getElementById('ghApplyBtn').style.display = 'inline-block';
+                    } else {
+                        s.textContent = 'Up to date (' + j.check.latest + ')';
+                        document.getElementById('ghApplyBtn').style.display = 'none';
+                    }
+                    return;
                 }
+                s.className = 'status error'; s.textContent = 'Check timed out';
             } catch (e) { s.className = 'status error'; s.textContent = 'Error: ' + e.message; }
         }
 
@@ -2414,23 +2443,12 @@ void setupWebServer()
         showDisplayTime();
         request->send(200, "application/json", "{\"status\":\"success\"}"); });
 
-    // Check GitHub for a newer release
+    // Kick off a GitHub release check - runs in loop(), poll /api/update/status
     server.on("/api/update/check", HTTP_POST, [](AsyncWebServerRequest *request)
               {
-        String tag = githubLatestTag();
-        if (tag.isEmpty()) {
-            request->send(502, "application/json", "{\"error\":\"GitHub check failed: " + lastGithubError + "\"}");
-            return;
-        }
-        StaticJsonDocument<256> doc;
-        doc["current"] = FW_VERSION;
-        doc["latest"] = tag;
-        String cur = tag;
-        if (cur.startsWith("v") || cur.startsWith("V")) cur.remove(0, 1);
-        doc["updateAvailable"] = (cur != FW_VERSION);
-        String response;
-        serializeJson(doc, response);
-        request->send(200, "application/json", response); });
+        githubCheckResult = "";
+        githubCheckPending = true;
+        request->send(200, "application/json", "{\"status\":\"checking\"}"); });
 
     // Trigger a GitHub OTA - the download runs in loop()
     server.on("/api/update/github", HTTP_POST, [](AsyncWebServerRequest *request)
@@ -2442,10 +2460,8 @@ void setupWebServer()
     // GitHub OTA progress/result, polled by the settings page
     server.on("/api/update/status", HTTP_GET, [](AsyncWebServerRequest *request)
               {
-        StaticJsonDocument<256> doc;
-        doc["status"] = netOtaStatus;
-        String response;
-        serializeJson(doc, response);
+        String response = "{\"status\":\"" + netOtaStatus + "\",\"check\":" +
+                          (githubCheckResult.isEmpty() ? String("null") : githubCheckResult) + "}";
         request->send(200, "application/json", response); });
 
     // API endpoint for WiFi reset
@@ -2650,18 +2666,44 @@ void showDisplayTime()
 
 String githubLatestTag()
 {
-    // GitHub releases API -> tag_name of the newest release
+    // GitHub releases API -> tag_name of the newest release.
+    // Staged so lastGithubError names the failing layer.
+    lastGithubError = "";
+
+    // 1) DNS
+    IPAddress ghIP;
+    if (!WiFi.hostByName("api.github.com", ghIP))
+    {
+        lastGithubError = "DNS resolve failed";
+        Serial.println("GitHub check: DNS resolve failed");
+        return "";
+    }
+
+    // 2) Raw TCP to 443 - proves outbound route exists before TLS
+    {
+        WiFiClient tcp;
+        tcp.setTimeout(8);
+        if (!tcp.connect("api.github.com", 443))
+        {
+            lastGithubError = "TCP :443 connect failed (firewall/route)";
+            Serial.println("GitHub check: TCP connect failed");
+            return "";
+        }
+        tcp.stop();
+    }
+
+    // 3) HTTPS GET - if this is -1 after TCP worked, it's the TLS handshake
     WiFiClientSecure client;
     client.setInsecure();
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    http.setTimeout(10000);
+    http.setTimeout(15000);
     http.begin(client, "https://api.github.com/repos/" GITHUB_REPO "/releases/latest");
     http.addHeader("User-Agent", "Faux-Lite-ESP32");
     int code = http.GET();
     if (code != 200)
     {
-        lastGithubError = "HTTP " + String(code);
+        lastGithubError = (code == -1) ? "TLS handshake failed" : "HTTP " + String(code);
         Serial.printf("GitHub release check failed: HTTP %d\n", code);
         http.end();
         return "";
