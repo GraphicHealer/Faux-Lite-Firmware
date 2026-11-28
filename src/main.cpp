@@ -2774,20 +2774,58 @@ void githubNetTask(void *param)
     vTaskDelete(NULL);
 }
 
+// Read one HTTP chunked-encoding block into Update; returns bytes written
+static size_t otaWriteChunked(WiFiClient *stream)
+{
+    size_t written = 0;
+    while (true)
+    {
+        String sizeLine = stream->readStringUntil('\n');
+        sizeLine.trim();
+        if (sizeLine.isEmpty())
+            continue; // stray CRLF between chunks
+        long chunkSize = strtol(sizeLine.c_str(), NULL, 16);
+        if (chunkSize <= 0)
+            break; // 0-length chunk = end of body
+        uint8_t buf[512];
+        while (chunkSize > 0)
+        {
+            size_t want = min(chunkSize, (long)sizeof(buf));
+            int got = stream->readBytes(buf, want);
+            if (got <= 0)
+            {
+                Serial.println("OTA dechunk: read timeout mid-chunk");
+                return written;
+            }
+            Update.write(buf, got);
+            written += got;
+            chunkSize -= got;
+        }
+        stream->readStringUntil('\n'); // trailing CRLF after each chunk
+    }
+    return written;
+}
+
 bool githubDownloadAndFlash(const String &version)
 {
     // Stream firmware.bin from Pages (plain HTTP) into the Update lib.
     // The domain is Cloudflare-fronted: ?v= busts its 4h edge cache,
-    // Accept-Encoding: identity avoids gzip/chunked games, and we retry
-    // once since a cold-cache first byte can stall past the read timeout.
+    // Accept-Encoding: identity avoids gzip, Connection: close avoids
+    // keep-alive ambiguity. Update.writeStream validates the first byte is
+    // the 0xE9 image magic - if the body hasn't arrived yet or the response
+    // is chunk-framed/compressed, it bails with 0 written, so we log the
+    // headers + first bytes and dechunk manually when needed.
+    const char *hdrKeys[] = {"Content-Length", "Transfer-Encoding", "Content-Encoding", "Content-Type"};
     for (int attempt = 1; attempt <= 2; attempt++)
     {
         HTTPClient http;
         http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
         http.setTimeout(30000);
+        http.collectHeaders(hdrKeys, 4);
         http.begin(UPDATE_BASE "/firmware.bin?v=" + version);
         http.addHeader("User-Agent", "Faux-Lite-ESP32");
         http.addHeader("Accept-Encoding", "identity");
+        http.addHeader("Connection", "close");
         int code = http.GET();
         if (code != 200)
         {
@@ -2796,14 +2834,36 @@ bool githubDownloadAndFlash(const String &version)
             return false;
         }
         int len = http.getSize();
+        String te = http.header("Transfer-Encoding");
+        Serial.printf("OTA headers: CL=%s TE=%s CE=%s CT=%s\n",
+                      http.header("Content-Length").c_str(), te.c_str(),
+                      http.header("Content-Encoding").c_str(), http.header("Content-Type").c_str());
+
+        // Wait for body bytes + peek the first one - verifies the stream is
+        // really the binary (0xE9 magic) and not empty/HTML/gzip
+        WiFiClient *stream = http.getStreamPtr();
+        unsigned long t0 = millis();
+        while (!stream->available() && millis() - t0 < 15000)
+            delay(50);
+        int pb = stream->peek();
+        Serial.printf("OTA body: first byte after %lums = 0x%02X (%s)\n",
+                      millis() - t0, pb,
+                      pb == 0xE9 ? "image magic" : pb == -1 ? "EMPTY" : pb == '<' ? "HTML?" : pb == 0x1F ? "gzip?" : "unexpected");
+
         if (!Update.begin(len > 0 ? len : UPDATE_SIZE_UNKNOWN))
         {
             netOtaStatus = "Update.begin failed";
             http.end();
             return false;
         }
-        http.getStreamPtr()->setTimeout(60000); // cold-cache first byte can be slow
-        size_t written = Update.writeStream(*http.getStreamPtr());
+        stream->setTimeout(60000); // cold-cache bytes can be slow
+
+        size_t written;
+        if (te == "chunked")
+            written = otaWriteChunked(stream);
+        else
+            written = Update.writeStream(*stream);
+
         bool ok = Update.end() && (len <= 0 || written == (size_t)len);
         http.end();
         if (ok)
