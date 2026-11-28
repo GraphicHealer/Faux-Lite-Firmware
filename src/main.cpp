@@ -94,6 +94,7 @@ String userGraphics[26];
 bool githubOtaPending = false;
 bool githubCheckPending = false;
 String githubCheckResult = ""; // JSON of last update check; "" while pending
+unsigned long rebootAtMs = 0;  // deferred reboot so HTTP responses flush first
 String netOtaStatus = "idle";
 String lastGithubError = ""; // details of the last failed GitHub API call
 
@@ -276,6 +277,12 @@ void loop()
             githubCheckResult = "{\"current\":\"" FW_VERSION "\",\"latest\":\"" + tag +
                                 "\",\"updateAvailable\":" + String(cur != FW_VERSION ? "true" : "false") + "}";
         }
+    }
+
+    if (rebootAtMs && millis() >= rebootAtMs)
+    {
+        rebootAtMs = 0;
+        ESP.restart();
     }
 
     delay(10);
@@ -2098,7 +2105,7 @@ void setupWebServer()
                     if (xhr.status === 200) {
                         status.className = 'status success';
                         status.textContent = 'Firmware uploaded! Device restarting...';
-                        setTimeout(() => location.reload(), 5000);
+                        setTimeout(() => location.reload(), 15000);
                     } else {
                         status.className = 'status error';
                         status.textContent = 'Upload failed';
@@ -2468,11 +2475,9 @@ void setupWebServer()
     server.on("/api/reset-wifi", HTTP_POST, [](AsyncWebServerRequest *request)
               {
         request->send(200, "application/json", "{\"status\":\"success\"}");
-
-        delay(1000);
         WiFiManager wm;
         wm.resetSettings();
-        ESP.restart(); });
+        rebootAtMs = millis() + 1500; });
 
     // OTA Update handler
     server.on("/update", HTTP_POST, [](AsyncWebServerRequest *request)
@@ -2480,10 +2485,10 @@ void setupWebServer()
             bool success = !Update.hasError();
             request->send(200, "application/json", success ? "{\"status\":\"success\"}" : "{\"error\":\"Update failed\"}");
 
-            if (success) {
-                delay(1000);
-                ESP.restart();
-            } }, handleOTAUpload);
+            // Reboot in loop() - restarting here kills the connection before
+            // the response flushes, so the UI shows "upload error" on success
+            if (success)
+                rebootAtMs = millis() + 3000; }, handleOTAUpload);
 
     server.begin();
     Serial.println("Web server started");
@@ -2695,6 +2700,7 @@ String githubLatestTag()
     // 3) HTTPS GET - if this is -1 after TCP worked, it's the TLS handshake
     WiFiClientSecure client;
     client.setInsecure();
+    client.setHandshakeTimeout(30);
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setTimeout(15000);
@@ -2703,8 +2709,14 @@ String githubLatestTag()
     int code = http.GET();
     if (code != 200)
     {
-        lastGithubError = (code == -1) ? "TLS handshake failed" : "HTTP " + String(code);
-        Serial.printf("GitHub release check failed: HTTP %d\n", code);
+        char tlsErr[96] = {0};
+        client.lastError(tlsErr, sizeof(tlsErr));
+        Serial.printf("GitHub HTTPS fail: code %d, mbedtls [%s], freeHeap %lu, maxAlloc %lu\n",
+                      code, tlsErr, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
+        if (code == -1)
+            lastGithubError = String("TLS failed") + (tlsErr[0] ? String(" (") + tlsErr + ")" : "");
+        else
+            lastGithubError = "HTTP " + String(code);
         http.end();
         return "";
     }
