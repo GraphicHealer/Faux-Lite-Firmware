@@ -1915,6 +1915,11 @@ void setupWebServer()
                 <button type="button" onclick="checkGhUpdate()">Check for Updates</button>
                 <button type="button" id="ghApplyBtn" onclick="applyGhUpdate()" style="display:none;">Download &amp; Install</button>
                 <div id="ghStatus" class="status"></div>
+                <div id="ghProgress" style="display:none; margin-top: 10px;">
+                    <div style="background: #1a1a1a; border-radius: 5px; overflow: hidden;">
+                        <div id="ghProgressBar" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); height: 30px; width: 0%; transition: width 0.3s; text-align: center; line-height: 30px; color: white; font-weight: 600;"></div>
+                    </div>
+                </div>
             </div>
             <hr>
             <form id="otaForm" enctype="multipart/form-data">
@@ -2049,8 +2054,8 @@ void setupWebServer()
             s.className = 'status success'; s.style.display = 'block';
             s.textContent = 'Downloading & flashing - device will reboot. Do not unplug!';
             try { await fetch('/api/update/github', { method: 'POST' }); } catch (e) {}
-            const progress = document.getElementById('otaProgress');
-            const bar = document.getElementById('progressBar');
+            const progress = document.getElementById('ghProgress');
+            const bar = document.getElementById('ghProgressBar');
             const poll = setInterval(async () => {
                 try {
                     const r = await fetch('/api/update/status');
