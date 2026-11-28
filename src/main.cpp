@@ -2693,7 +2693,8 @@ String githubLatestTag()
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setTimeout(15000);
-    http.begin(UPDATE_BASE "/update.json");
+    // ?v= busts Cloudflare's edge cache so a new release is visible immediately
+    http.begin(UPDATE_BASE "/update.json?v=" + String(millis()));
     http.addHeader("User-Agent", "Faux-Lite-ESP32");
     int code = http.GET();
     if (code != 200)
@@ -2747,38 +2748,49 @@ void githubNetTask(void *param)
     vTaskDelete(NULL);
 }
 
-bool githubDownloadAndFlash()
+bool githubDownloadAndFlash(const String &version)
 {
-    // Stream firmware.bin from GitHub Pages (plain HTTP) into the Update lib
-    HTTPClient http;
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    http.setTimeout(30000);
-    http.begin(UPDATE_BASE "/firmware.bin");
-    http.addHeader("User-Agent", "Faux-Lite-ESP32");
-    int code = http.GET();
-    if (code != 200)
+    // Stream firmware.bin from Pages (plain HTTP) into the Update lib.
+    // The domain is Cloudflare-fronted: ?v= busts its 4h edge cache,
+    // Accept-Encoding: identity avoids gzip/chunked games, and we retry
+    // once since a cold-cache first byte can stall past the read timeout.
+    for (int attempt = 1; attempt <= 2; attempt++)
     {
-        netOtaStatus = "download failed (HTTP " + String(code) + ")";
+        HTTPClient http;
+        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+        http.setTimeout(30000);
+        http.begin(UPDATE_BASE "/firmware.bin?v=" + version);
+        http.addHeader("User-Agent", "Faux-Lite-ESP32");
+        http.addHeader("Accept-Encoding", "identity");
+        int code = http.GET();
+        if (code != 200)
+        {
+            netOtaStatus = "download failed (HTTP " + String(code) + ")";
+            http.end();
+            return false;
+        }
+        int len = http.getSize();
+        if (!Update.begin(len > 0 ? len : UPDATE_SIZE_UNKNOWN))
+        {
+            netOtaStatus = "Update.begin failed";
+            http.end();
+            return false;
+        }
+        http.getStreamPtr()->setTimeout(60000); // cold-cache first byte can be slow
+        size_t written = Update.writeStream(*http.getStreamPtr());
+        bool ok = Update.end() && (len <= 0 || written == (size_t)len);
         http.end();
-        return false;
-    }
-    int len = http.getSize();
-    if (!Update.begin(len > 0 ? len : UPDATE_SIZE_UNKNOWN))
-    {
-        netOtaStatus = "Update.begin failed";
-        http.end();
-        return false;
-    }
-    size_t written = Update.writeStream(*http.getStreamPtr());
-    bool ok = Update.end() && (len <= 0 || written == (size_t)len);
-    http.end();
-    if (!ok)
-    {
+        if (ok)
+        {
+            netOtaStatus = "done - rebooting";
+            return true;
+        }
         netOtaStatus = "flash failed (" + String(written) + "/" + String(len) + ")";
-        return false;
+        Serial.printf("OTA download attempt %d: wrote %u/%d\n", attempt, (unsigned)written, len);
+        Update.abort();
+        delay(2000);
     }
-    netOtaStatus = "done - rebooting";
-    return true;
+    return false;
 }
 
 void performGithubUpdate()
@@ -2804,7 +2816,7 @@ void performGithubUpdate()
     Serial.println("Updating " FW_VERSION " -> " + tag);
     displayBootMessageRaw("<FQ><CC><SJ>Updating");
     netOtaStatus = "downloading " + tag;
-    if (githubDownloadAndFlash())
+    if (githubDownloadAndFlash(tag))
     {
         Serial.println("GitHub OTA complete - rebooting");
         delay(1000);
