@@ -2051,7 +2051,12 @@ void setupWebServer()
                     const r = await fetch('/api/update/status');
                     const j = await r.json();
                     s.textContent = 'Status: ' + j.status;
-                    if (j.status.startsWith('failed') || j.status === 'up to date') clearInterval(poll);
+                    if (j.status.startsWith('done')) {
+                        clearInterval(poll);
+                        waitForDeviceAndFinish();
+                    } else if (j.status.startsWith('failed') || j.status === 'up to date') {
+                        clearInterval(poll);
+                    }
                 } catch (e) { /* device rebooting */ }
             }, 3000);
         }
@@ -2089,9 +2094,7 @@ void setupWebServer()
 
                 xhr.addEventListener('load', () => {
                     if (xhr.status === 200) {
-                        status.className = 'status success';
-                        status.textContent = 'Firmware uploaded! Device restarting...';
-                        setTimeout(() => location.reload(), 15000);
+                        waitForDeviceAndFinish();
                     } else {
                         status.className = 'status error';
                         status.textContent = 'Upload failed';
@@ -2123,7 +2126,30 @@ void setupWebServer()
                     });
             }
         }
+
+        // Full-screen wait: show while the device reboots + reconnects (~20s),
+        // then a success screen, then back to settings
+        async function waitForDeviceAndFinish() {
+            const w = document.getElementById('otaWait');
+            w.style.display = 'block';
+            w.innerHTML = '<h2>Firmware updating, please wait...</h2>' +
+                          '<p style="padding:0 20px;">The device is rebooting and reconnecting to WiFi - this takes about 20 seconds.</p>';
+            await new Promise(r => setTimeout(r, 8000)); // let the reboot actually happen
+            for (let i = 0; i < 30; i++) {               // ~90s of polling
+                await new Promise(r => setTimeout(r, 3000));
+                try {
+                    const r = await fetch('/api/info', { cache: 'no-store' });
+                    if (r.ok) {
+                        w.innerHTML = '<h2>Update Success!</h2><p>Back to settings in a few seconds...</p>';
+                        setTimeout(() => location.href = '/settings', 5000);
+                        return;
+                    }
+                } catch (e) { /* still rebooting */ }
+            }
+            w.innerHTML = "<h2>Still restarting...</h2><p>It's taking a while - try refreshing manually soon.</p>";
+        }
     </script>
+    <div id="otaWait" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:#FFFF00; z-index:999; text-align:center; padding-top:15%;"></div>
 </body>
 </html>
 )rawliteral";
