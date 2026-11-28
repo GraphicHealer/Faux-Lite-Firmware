@@ -5,9 +5,12 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <Update.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <vector>
 #include <time.h>
+#include <stdio.h>
 #include <FS.h>
 #include <LittleFS.h>
 
@@ -22,6 +25,10 @@
 // and is fully off screen at 8.7s. ESP32 reaches this delay ~1.5s after
 // power, so 7500ms puts our first command right as the sign's text clears.
 #define SIGN_BOOT_DELAY_MS 7500
+
+// Firmware version - bump per release; used for GitHub update checks
+#define FW_VERSION "1.0.0"
+#define GITHUB_REPO "GraphicHealer/Faux-Lite-Firmware"
 
 // Preferences storage
 Preferences preferences;
@@ -83,6 +90,16 @@ int lastCheckedMinute = -1;
 // default. Re-uploaded after every <D*> since the wipe restores defaults.
 String userGraphics[26];
 
+// GitHub OTA state - the download/flash runs in loop(), not the async handler
+bool githubOtaPending = false;
+String netOtaStatus = "idle";
+
+// Scheduled auto-update: check GitHub once daily at a configured minute-of-day
+// (default midnight). Disabled by default - enable in Settings.
+bool autoUpdateEnabled = false;
+int autoUpdateMin = 0; // minutes since midnight (0 = 00:00)
+int lastAutoUpdateDay = -1;
+
 // Web server
 AsyncWebServer server(80);
 
@@ -101,6 +118,10 @@ void sendBlankGraphic();
 void sendSignGraphics();
 void blankDisplay();
 void wipeSign();
+void setDisplayTime(struct tm *t, bool mode24 = true);
+void syncDisplayTime();
+String githubLatestTag();
+void performGithubUpdate();
 void restoreLastDisplay();
 String getChipID();
 void handleOTAUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final);
@@ -129,6 +150,8 @@ void setup()
     apOnlyMode = preferences.getBool("apOnlyMode", false);
     startBlank = preferences.getBool("startBlank", false);
     timeZone = preferences.getString("timeZone", "UTC0");
+    autoUpdateEnabled = preferences.getBool("autoUpd", false);
+    autoUpdateMin = preferences.getInt("autoUpdMin", 0);
     preferences.end();
 
     // Mount LittleFS for queue/schedule storage (uses the spiffs partition)
@@ -177,6 +200,10 @@ void setup()
     // Setup WiFi with captive portal
     setupWiFi();
 
+    // Push the current time to the sign's internal clock (NTP if available,
+    // otherwise the ESP32's own time)
+    syncDisplayTime();
+
     // Setup mDNS for network discovery
     String mdnsName = "faux-lite-" + getChipID();
     if (MDNS.begin(mdnsName.c_str()))
@@ -220,6 +247,14 @@ void loop()
 {
     // Queued messages run natively on the sign - only schedules need checking
     checkSchedules();
+
+    // GitHub OTA runs here, not inside the async web handler
+    if (githubOtaPending)
+    {
+        githubOtaPending = false;
+        performGithubUpdate();
+    }
+
     delay(10);
 }
 
@@ -1815,6 +1850,13 @@ void setupWebServer()
                     </select>
                     <input type="text" id="timeZone" name="timeZone" placeholder="POSIX TZ string" style="margin-top: 5px;">
                 </div>
+                <div class="form-group">
+                    <label>
+                        <input type="checkbox" id="autoUpdate" name="autoUpdate" style="width: auto;">
+                        Auto-update daily from GitHub at
+                    </label>
+                    <input type="time" id="autoUpdateTime" name="autoUpdateTime" value="00:00">
+                </div>
                 <button type="submit">Save Settings</button>
                 <div id="settingsStatus" class="status"></div>
             </form>
@@ -1826,6 +1868,14 @@ void setupWebServer()
                 Upload a new firmware binary (.bin file) to update the device.
                 The device will restart after a successful update.
             </div>
+            <div class="form-group">
+                <label>Update from GitHub</label>
+                <div id="ghVersion" style="font-size: 12px; margin-bottom: 5px;">Current: )rawliteral" + String(FW_VERSION) + R"rawliteral(</div>
+                <button type="button" onclick="checkGhUpdate()">Check for Updates</button>
+                <button type="button" id="ghApplyBtn" onclick="applyGhUpdate()" style="display:none;">Download &amp; Install</button>
+                <div id="ghStatus" class="status"></div>
+            </div>
+            <hr>
             <form id="otaForm" enctype="multipart/form-data">
                 <div class="form-group">
                     <label>Select Firmware File</label>
@@ -1862,6 +1912,10 @@ void setupWebServer()
         document.getElementById('startBlank').checked = )rawliteral" + String(startBlank ? "true" : "false") + R"rawliteral(;
         document.getElementById('apOnlyMode').checked = )rawliteral" + String(apOnlyMode ? "true" : "false") + R"rawliteral(;
         document.getElementById('timeZone').value = ')rawliteral" + timeZone + R"rawliteral(';
+        document.getElementById('autoUpdate').checked = )rawliteral" + String(autoUpdateEnabled ? "true" : "false") + R"rawliteral(;
+        document.getElementById('autoUpdateTime').value = ')rawliteral" +
+            (autoUpdateMin / 60 < 10 ? "0" : "") + String(autoUpdateMin / 60) + ":" +
+            (autoUpdateMin % 60 < 10 ? "0" : "") + String(autoUpdateMin % 60) + R"rawliteral(';
         (function() {
             const sel = document.getElementById('tzPreset');
             const cur = document.getElementById('timeZone').value;
@@ -1891,6 +1945,8 @@ void setupWebServer()
             const startBlank = document.getElementById('startBlank').checked;
             const apOnlyMode = document.getElementById('apOnlyMode').checked;
             const timeZone = document.getElementById('timeZone').value;
+            const autoUpdate = document.getElementById('autoUpdate').checked;
+            const autoUpdateTime = document.getElementById('autoUpdateTime').value;
 
             try {
                 const response = await fetch('/api/settings', {
@@ -1901,7 +1957,9 @@ void setupWebServer()
                         baudRate: parseInt(baudRate),
                         startBlank,
                         apOnlyMode,
-                        timeZone
+                        timeZone,
+                        autoUpdate,
+                        autoUpdateTime
                     })
                 });
 
@@ -1918,6 +1976,39 @@ void setupWebServer()
                 status.textContent = 'Error: ' + err.message;
             }
         });
+
+        async function checkGhUpdate() {
+            const s = document.getElementById('ghStatus');
+            s.className = 'status success'; s.style.display = 'block';
+            s.textContent = 'Checking GitHub...';
+            try {
+                const r = await fetch('/api/update/check', { method: 'POST' });
+                const j = await r.json();
+                if (!r.ok) { s.className = 'status error'; s.textContent = j.error || 'Check failed'; return; }
+                if (j.updateAvailable) {
+                    s.textContent = 'Update available: ' + j.latest + ' (you have ' + j.current + ')';
+                    document.getElementById('ghApplyBtn').style.display = 'inline-block';
+                } else {
+                    s.textContent = 'Up to date (' + j.latest + ')';
+                    document.getElementById('ghApplyBtn').style.display = 'none';
+                }
+            } catch (e) { s.className = 'status error'; s.textContent = 'Error: ' + e.message; }
+        }
+
+        async function applyGhUpdate() {
+            const s = document.getElementById('ghStatus');
+            s.className = 'status success'; s.style.display = 'block';
+            s.textContent = 'Downloading & flashing - device will reboot. Do not unplug!';
+            try { await fetch('/api/update/github', { method: 'POST' }); } catch (e) {}
+            const poll = setInterval(async () => {
+                try {
+                    const r = await fetch('/api/update/status');
+                    const j = await r.json();
+                    s.textContent = 'Status: ' + j.status;
+                    if (j.status.startsWith('failed') || j.status === 'up to date') clearInterval(poll);
+                } catch (e) { /* device rebooting */ }
+            }, 3000);
+        }
 
         document.getElementById('otaForm').addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -2041,6 +2132,14 @@ void setupWebServer()
             bool newApOnlyMode = doc["apOnlyMode"].as<bool>();
             String newTimeZone = doc["timeZone"].as<String>();
             if (newTimeZone.isEmpty()) newTimeZone = "UTC0";
+            bool newAutoUpd = doc["autoUpdate"].as<bool>();
+            String newAutoUpdTime = doc["autoUpdateTime"].as<String>();
+            int newAutoUpdMin = 0;
+            {
+                int h, m;
+                if (sscanf(newAutoUpdTime.c_str(), "%d:%d", &h, &m) == 2)
+                    newAutoUpdMin = constrain(h, 0, 23) * 60 + constrain(m, 0, 59);
+            }
 
             preferences.begin("faux-lite", false);
             preferences.putString("signID", newSignID);
@@ -2048,7 +2147,12 @@ void setupWebServer()
             preferences.putBool("startBlank", newStartBlank);
             preferences.putBool("apOnlyMode", newApOnlyMode);
             preferences.putString("timeZone", newTimeZone);
+            preferences.putBool("autoUpd", newAutoUpd);
+            preferences.putInt("autoUpdMin", newAutoUpdMin);
             preferences.end();
+
+            autoUpdateEnabled = newAutoUpd;
+            autoUpdateMin = newAutoUpdMin;
 
             request->send(200, "application/json", "{\"status\":\"success\"}");
 
@@ -2060,7 +2164,7 @@ void setupWebServer()
               {
         StaticJsonDocument<512> doc;
         doc["device"] = "faux-lite";
-        doc["version"] = "1.0";
+        doc["version"] = FW_VERSION;
         doc["chip_id"] = getChipID();
         doc["sign_id"] = signID;
         doc["baud_rate"] = baudRate;
@@ -2206,6 +2310,113 @@ void setupWebServer()
               {
         wipeSign();
         request->send(200, "application/json", "{\"status\":\"success\"}"); });
+
+    // API endpoint to set the sign's internal clock. JSON body:
+    //   {"time": "2026-11-28 14:30:00"}  -> set to that local time
+    //   {"time": "2026-11-28T14:30:00"} -> also accepted
+    //   {"time": 1732800000}            -> epoch seconds
+    //   {} or missing/blank "time"      -> sync from NTP (ESP32 time)
+    server.on("/api/time", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
+              {
+            String *body;
+            if (index == 0) {
+                request->_tempObject = new String();
+                ((String *)request->_tempObject)->reserve(total);
+            }
+            body = (String *)request->_tempObject;
+            body->concat((const char *)data, len);
+            if (index + len < total)
+                return;
+
+            StaticJsonDocument<256> doc;
+            DeserializationError error = deserializeJson(doc, *body);
+            delete body;
+            request->_tempObject = NULL;
+            if (error) {
+                request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+                return;
+            }
+
+            struct tm t;
+            bool ok = false;
+            String ts = doc["time"].as<String>();
+
+            if (ts.isEmpty()) {
+                // No time given - sync from NTP / ESP32's own clock
+                ok = getLocalTime(&t, 5000);
+                if (!ok) {
+                    time_t now = time(nullptr);
+                    localtime_r(&now, &t);
+                    ok = true;
+                }
+            } else {
+                // Try epoch seconds first (all digits)
+                bool digits = true;
+                for (size_t i = 0; i < ts.length(); i++)
+                    if (!isDigit(ts[i])) { digits = false; break; }
+                if (digits && ts.length() >= 8) {
+                    time_t e = (time_t)ts.toDouble();
+                    localtime_r(&e, &t);
+                    ok = true;
+                } else {
+                    // "YYYY-MM-DD HH:MM:SS" or ISO "YYYY-MM-DDTHH:MM:SS"
+                    int Y, M, D, h, m, s;
+                    char sep;
+                    if (sscanf(ts.c_str(), "%d-%d-%d%c%d:%d:%d", &Y, &M, &D, &sep, &h, &m, &s) == 7) {
+                        t.tm_year = Y - 1900;
+                        t.tm_mon = M - 1;
+                        t.tm_mday = D;
+                        t.tm_hour = h;
+                        t.tm_min = m;
+                        t.tm_sec = s;
+                        t.tm_isdst = -1;
+                        mktime(&t); // fills in tm_wday
+                        ok = true;
+                    }
+                }
+            }
+
+            if (!ok) {
+                request->send(400, "application/json", "{\"error\":\"Bad time format\"}");
+                return;
+            }
+
+            setDisplayTime(&t, true);
+            request->send(200, "application/json", "{\"status\":\"success\"}"); });
+
+    // Check GitHub for a newer release
+    server.on("/api/update/check", HTTP_POST, [](AsyncWebServerRequest *request)
+              {
+        String tag = githubLatestTag();
+        if (tag.isEmpty()) {
+            request->send(502, "application/json", "{\"error\":\"GitHub check failed\"}");
+            return;
+        }
+        StaticJsonDocument<256> doc;
+        doc["current"] = FW_VERSION;
+        doc["latest"] = tag;
+        String cur = tag;
+        if (cur.startsWith("v") || cur.startsWith("V")) cur.remove(0, 1);
+        doc["updateAvailable"] = (cur != FW_VERSION);
+        String response;
+        serializeJson(doc, response);
+        request->send(200, "application/json", response); });
+
+    // Trigger a GitHub OTA - the download runs in loop()
+    server.on("/api/update/github", HTTP_POST, [](AsyncWebServerRequest *request)
+              {
+        githubOtaPending = true;
+        netOtaStatus = "downloading";
+        request->send(200, "application/json", "{\"status\":\"started\"}"); });
+
+    // GitHub OTA progress/result, polled by the settings page
+    server.on("/api/update/status", HTTP_GET, [](AsyncWebServerRequest *request)
+              {
+        StaticJsonDocument<256> doc;
+        doc["status"] = netOtaStatus;
+        String response;
+        serializeJson(doc, response);
+        request->send(200, "application/json", response); });
 
     // API endpoint for WiFi reset
     server.on("/api/reset-wifi", HTTP_POST, [](AsyncWebServerRequest *request)
@@ -2382,6 +2593,139 @@ void sendUserGraphics()
     }
 }
 
+void setDisplayTime(struct tm *t, bool mode24)
+{
+    // <TCCYYMMDDWhhmmssH> - the protocol's only GLOBAL command: sets the
+    // clock on every daisy-chained sign, so it is sent WITHOUT the <IDxx>
+    // prefix. H: 0 = 12hr display, 1 = 24hr display.
+    char cmd[24];
+    snprintf(cmd, sizeof(cmd), "<T%02d%02d%02d%02d%d%02d%02d%02d%d>",
+             (t->tm_year + 1900) / 100, (t->tm_year + 1900) % 100,
+             t->tm_mon + 1, t->tm_mday, t->tm_wday,
+             t->tm_hour, t->tm_min, t->tm_sec, mode24 ? 1 : 0);
+    ProliteSerial.print(cmd);
+    ProliteSerial.print("\r\n");
+    Serial.printf("Set display time: %s\n", cmd);
+}
+
+String githubLatestTag()
+{
+    // GitHub releases API -> tag_name of the newest release
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setTimeout(10000);
+    http.begin(client, "https://api.github.com/repos/" GITHUB_REPO "/releases/latest");
+    http.addHeader("User-Agent", "Faux-Lite-ESP32");
+    int code = http.GET();
+    if (code != 200)
+    {
+        Serial.printf("GitHub release check failed: HTTP %d\n", code);
+        http.end();
+        return "";
+    }
+    // The release JSON is huge - filter down to just tag_name
+    StaticJsonDocument<64> filter;
+    filter["tag_name"] = true;
+    StaticJsonDocument<256> doc;
+    DeserializationError err = deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter));
+    http.end();
+    if (err)
+    {
+        Serial.printf("GitHub JSON parse failed: %s\n", err.c_str());
+        return "";
+    }
+    return doc["tag_name"].as<String>();
+}
+
+bool githubDownloadAndFlash()
+{
+    // Stream the latest release's firmware.bin straight into the Update lib.
+    // GitHub 302-redirects asset downloads - followRedirects handles that.
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setTimeout(30000);
+    http.begin(client, "https://github.com/" GITHUB_REPO "/releases/latest/download/firmware.bin");
+    http.addHeader("User-Agent", "Faux-Lite-ESP32");
+    int code = http.GET();
+    if (code != 200)
+    {
+        netOtaStatus = "download failed (HTTP " + String(code) + ")";
+        http.end();
+        return false;
+    }
+    int len = http.getSize();
+    if (!Update.begin(len > 0 ? len : UPDATE_SIZE_UNKNOWN))
+    {
+        netOtaStatus = "Update.begin failed";
+        http.end();
+        return false;
+    }
+    size_t written = Update.writeStream(*http.getStreamPtr());
+    bool ok = Update.end() && (len <= 0 || written == (size_t)len);
+    http.end();
+    if (!ok)
+    {
+        netOtaStatus = "flash failed (" + String(written) + "/" + String(len) + ")";
+        return false;
+    }
+    netOtaStatus = "done - rebooting";
+    return true;
+}
+
+void performGithubUpdate()
+{
+    Serial.println("Checking GitHub for updates...");
+    String tag = githubLatestTag();
+    if (tag.isEmpty())
+    {
+        netOtaStatus = "check failed";
+        Serial.println("GitHub OTA aborted: release check failed");
+        return;
+    }
+    String latest = tag;
+    if (latest.startsWith("v") || latest.startsWith("V"))
+        latest.remove(0, 1);
+    if (latest == FW_VERSION)
+    {
+        netOtaStatus = "up to date";
+        Serial.println("Already on latest release: " + tag);
+        return;
+    }
+
+    Serial.println("Updating " FW_VERSION " -> " + tag);
+    displayBootMessageRaw("<FQ><CC><SJ>Updating");
+    netOtaStatus = "downloading " + tag;
+    if (githubDownloadAndFlash())
+    {
+        Serial.println("GitHub OTA complete - rebooting");
+        delay(1000);
+        ESP.restart();
+    }
+    Serial.println("GitHub OTA failed: " + netOtaStatus);
+    displayBootMessageRaw("<FQ><CC><SJ>Update Failed");
+    delay(5000);
+    netOtaStatus = "failed: " + netOtaStatus;
+    restoreLastDisplay();
+}
+
+void syncDisplayTime()
+{
+    // Wait briefly for NTP; fall back to the ESP32's own clock if unreachable
+    struct tm t;
+    if (getLocalTime(&t, 5000))
+        timeSynced = true;
+    else
+    {
+        time_t now = time(nullptr);
+        localtime_r(&now, &t);
+    }
+    setDisplayTime(&t, true);
+}
+
 void restoreLastDisplay()
 {
     // Load last saved display state from preferences
@@ -2525,9 +2869,6 @@ void checkSchedules()
             return;
         }
     }
-    if (schedules.empty())
-        return;
-
     time_t now = time(nullptr);
     struct tm t;
     localtime_r(&now, &t);
@@ -2536,6 +2877,19 @@ void checkSchedules()
     if (t.tm_min == lastCheckedMinute)
         return;
     lastCheckedMinute = t.tm_min;
+
+    // Daily auto-update: check GitHub at the configured minute, once per day.
+    // performGithubUpdate() compares versions - it only flashes if newer.
+    if (autoUpdateEnabled && lastAutoUpdateDay != t.tm_yday &&
+        t.tm_hour * 60 + t.tm_min == autoUpdateMin)
+    {
+        lastAutoUpdateDay = t.tm_yday;
+        Serial.println("Scheduled auto-update check");
+        githubOtaPending = true;
+    }
+
+    if (schedules.empty())
+        return;
 
     for (size_t i = 0; i < schedules.size(); i++)
     {

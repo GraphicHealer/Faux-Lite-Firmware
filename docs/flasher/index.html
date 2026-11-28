@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Faux-Lite Web Flasher</title>
+    <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+    <style>
+        body {
+            font-family: Arial, Helvetica, sans-serif;
+            background: #FFFF00;
+            color: #000000;
+            margin: 0;
+            padding: 0;
+        }
+        .navbar {
+            background: #000000;
+            color: #FFFF00;
+            padding: 10px;
+            border: 3px solid #000000;
+            display: flex;
+            align-items: center;
+        }
+        .navbar h1 {
+            margin: 0;
+            font-size: 24px;
+        }
+        .container {
+            max-width: 600px;
+            margin: 20px auto;
+            padding: 0 10px;
+        }
+        .panel {
+            background: #FFFFFF;
+            padding: 15px;
+            border: 3px solid #000000;
+            margin-bottom: 20px;
+        }
+        .panel h2 {
+            margin: 0 0 15px 0;
+            padding-bottom: 5px;
+            border-bottom: 2px solid #000000;
+            font-size: 18px;
+        }
+        .info {
+            background: #EEEEEE;
+            padding: 8px;
+            border: 1px solid #000000;
+            font-size: 12px;
+            margin-bottom: 10px;
+        }
+        ol { padding-left: 20px; }
+        a { color: #0000FF; }
+    </style>
+</head>
+<body>
+    <div class="navbar">
+        <h1>Faux-Lite Web Flasher</h1>
+    </div>
+    <div class="container">
+        <div class="panel">
+            <h2>Install Firmware</h2>
+            <div class="info">
+                Installs the latest Faux-Lite release directly from GitHub.
+                Requires a browser with WebSerial (Chrome, Edge, Opera).
+            </div>
+            <ol>
+                <li>Connect the ESP32-S2 to this computer via USB</li>
+                <li>Click Install, pick the serial port</li>
+                <li>Wait for the flash to finish - the device reboots into its WiFi setup AP</li>
+            </ol>
+            <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
+        </div>
+        <div class="panel">
+            <h2>After Flashing</h2>
+            <ol>
+                <li>Join the <b>Faux-Lite_XXXX</b> WiFi network</li>
+                <li>The captive portal opens automatically (or visit 192.168.4.1)</li>
+                <li>Pick your WiFi - the sign shows the assigned IP</li>
+            </ol>
+        </div>
+    </div>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "Faux-Lite",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S2",
+      "parts": [
+        {
+          "path": "https://github.com/GraphicHealer/Faux-Lite-Firmware/releases/latest/download/faux-lite-installer.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

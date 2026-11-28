@@ -1,0 +1,35 @@
+name: Release Build
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+
+      - name: Install PlatformIO + esptool
+        run: pip install -U platformio esptool
+
+      - name: Build firmware
+        run: pio run
+
+      # Single offset-0 image for the web flasher (bootloader + partitions + app)
+      - name: Merge installer image
+        run: |
+          esptool.py --chip esp32s2 merge_bin -o faux-lite-installer.bin \
+            --flash_mode qio --flash_freq 80m --flash_size 4MB \
+            0x1000 .pio/build/esp32dev/bootloader.bin \
+            0x8000 .pio/build/esp32dev/partitions.bin \
+            0x10000 .pio/build/esp32dev/firmware.bin
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            .pio/build/esp32dev/firmware.bin
+            faux-lite-installer.bin
