@@ -93,6 +93,7 @@ String userGraphics[26];
 // GitHub OTA state - the download/flash runs in loop(), not the async handler
 bool githubOtaPending = false;
 String netOtaStatus = "idle";
+String lastGithubError = ""; // details of the last failed GitHub API call
 
 // Scheduled auto-update: check GitHub once daily at a configured minute-of-day
 // (default midnight). Disabled by default - enable in Settings.
@@ -2418,7 +2419,7 @@ void setupWebServer()
               {
         String tag = githubLatestTag();
         if (tag.isEmpty()) {
-            request->send(502, "application/json", "{\"error\":\"GitHub check failed\"}");
+            request->send(502, "application/json", "{\"error\":\"GitHub check failed: " + lastGithubError + "\"}");
             return;
         }
         StaticJsonDocument<256> doc;
@@ -2660,18 +2661,21 @@ String githubLatestTag()
     int code = http.GET();
     if (code != 200)
     {
+        lastGithubError = "HTTP " + String(code);
         Serial.printf("GitHub release check failed: HTTP %d\n", code);
         http.end();
         return "";
     }
-    // The release JSON is huge - filter down to just tag_name
+    // The release JSON is huge - filter down to just tag_name, and parse
+    // straight off the stream so we never buffer the whole body in a String
     StaticJsonDocument<64> filter;
     filter["tag_name"] = true;
     StaticJsonDocument<256> doc;
-    DeserializationError err = deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter));
+    DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
     http.end();
     if (err)
     {
+        lastGithubError = "JSON parse: " + String(err.c_str());
         Serial.printf("GitHub JSON parse failed: %s\n", err.c_str());
         return "";
     }
