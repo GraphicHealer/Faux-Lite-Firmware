@@ -2714,7 +2714,10 @@ String githubLatestTag()
         Serial.printf("GitHub HTTPS fail: code %d, mbedtls [%s], freeHeap %lu, maxAlloc %lu\n",
                       code, tlsErr, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
         if (code == -1)
-            lastGithubError = String("TLS failed") + (tlsErr[0] ? String(" (") + tlsErr + ")" : "");
+        {
+            lastGithubError = String("TLS failed") + (tlsErr[0] ? String(" (") + tlsErr + ")" : "") +
+                              " heap:" + String(ESP.getFreeHeap()) + "/" + String(ESP.getMaxAllocHeap());
+        }
         else
             lastGithubError = "HTTP " + String(code);
         http.end();
