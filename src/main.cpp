@@ -6,7 +6,6 @@
 #include <Preferences.h>
 #include <Update.h>
 #include <HTTPClient.h>
-#include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <vector>
 #include <time.h>
@@ -26,9 +25,11 @@
 // power, so 7500ms puts our first command right as the sign's text clears.
 #define SIGN_BOOT_DELAY_MS 7500
 
-// Firmware version - bump per release; used for GitHub update checks
-#define FW_VERSION "1.1.0"
-#define GITHUB_REPO "GraphicHealer/Faux-Lite-Firmware"
+// Firmware version - CI stamps the release tag over this; bump for local builds
+#define FW_VERSION "1.1.6"
+// Plain-HTTP update feed hosted on GitHub Pages (TLS doesn't fit in the S2's
+// RAM). The release workflow commits firmware.bin + update.json into docs/.
+#define UPDATE_BASE "http://graphichealer.com/Faux-Lite-Firmware"
 
 // Preferences storage
 Preferences preferences;
@@ -2675,68 +2676,43 @@ String githubLatestTag()
     // Staged so lastGithubError names the failing layer.
     lastGithubError = "";
 
+    // Plain-HTTP fetch of update.json from GitHub Pages - no TLS, so the
+    // ~30KB mbedTLS handshake buffers never get allocated on the S2's RAM.
+    lastGithubError = "";
+
     // 1) DNS
     IPAddress ghIP;
-    if (!WiFi.hostByName("api.github.com", ghIP))
+    if (!WiFi.hostByName("graphichealer.com", ghIP))
     {
         lastGithubError = "DNS resolve failed";
-        Serial.println("GitHub check: DNS resolve failed");
+        Serial.println("Update check: DNS resolve failed");
         return "";
     }
 
-    // 2) Raw TCP to 443 - proves outbound route exists before TLS
-    {
-        WiFiClient tcp;
-        tcp.setTimeout(8);
-        if (!tcp.connect("api.github.com", 443))
-        {
-            lastGithubError = "TCP :443 connect failed (firewall/route)";
-            Serial.println("GitHub check: TCP connect failed");
-            return "";
-        }
-        tcp.stop();
-    }
-
-    // 3) HTTPS GET - if this is -1 after TCP worked, it's the TLS handshake
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setHandshakeTimeout(30);
+    // 2) HTTP GET update.json -> {"version":"x.y.z"}
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setTimeout(15000);
-    http.begin(client, "https://api.github.com/repos/" GITHUB_REPO "/releases/latest");
+    http.begin(UPDATE_BASE "/update.json");
     http.addHeader("User-Agent", "Faux-Lite-ESP32");
     int code = http.GET();
     if (code != 200)
     {
-        char tlsErr[96] = {0};
-        client.lastError(tlsErr, sizeof(tlsErr));
-        Serial.printf("GitHub HTTPS fail: code %d, mbedtls [%s], freeHeap %lu, maxAlloc %lu\n",
-                      code, tlsErr, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap());
-        if (code == -1)
-        {
-            lastGithubError = String("TLS failed") + (tlsErr[0] ? String(" (") + tlsErr + ")" : "") +
-                              " heap:" + String(ESP.getFreeHeap()) + "/" + String(ESP.getMaxAllocHeap());
-        }
-        else
-            lastGithubError = "HTTP " + String(code);
+        lastGithubError = "HTTP " + String(code);
+        Serial.printf("Update check failed: HTTP %d\n", code);
         http.end();
         return "";
     }
-    // The release JSON is huge - filter down to just tag_name, and parse
-    // straight off the stream so we never buffer the whole body in a String
-    StaticJsonDocument<64> filter;
-    filter["tag_name"] = true;
     StaticJsonDocument<256> doc;
-    DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+    DeserializationError err = deserializeJson(doc, http.getStream());
     http.end();
     if (err)
     {
         lastGithubError = "JSON parse: " + String(err.c_str());
-        Serial.printf("GitHub JSON parse failed: %s\n", err.c_str());
+        Serial.printf("Update JSON parse failed: %s\n", err.c_str());
         return "";
     }
-    return doc["tag_name"].as<String>();
+    return doc["version"].as<String>();
 }
 
 // Dedicated task for all blocking GitHub network work (release checks and the
@@ -2773,14 +2749,11 @@ void githubNetTask(void *param)
 
 bool githubDownloadAndFlash()
 {
-    // Stream the latest release's firmware.bin straight into the Update lib.
-    // GitHub 302-redirects asset downloads - followRedirects handles that.
-    WiFiClientSecure client;
-    client.setInsecure();
+    // Stream firmware.bin from GitHub Pages (plain HTTP) into the Update lib
     HTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setTimeout(30000);
-    http.begin(client, "https://github.com/" GITHUB_REPO "/releases/latest/download/firmware.bin");
+    http.begin(UPDATE_BASE "/firmware.bin");
     http.addHeader("User-Agent", "Faux-Lite-ESP32");
     int code = http.GET();
     if (code != 200)
