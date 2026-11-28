@@ -93,6 +93,7 @@ String userGraphics[26];
 // GitHub OTA state - the download/flash runs in loop(), not the async handler
 bool githubOtaPending = false;
 bool githubCheckPending = false;
+volatile bool githubNetTaskRunning = false;
 String githubCheckResult = ""; // JSON of last update check; "" while pending
 unsigned long rebootAtMs = 0;  // deferred reboot so HTTP responses flush first
 String netOtaStatus = "idle";
@@ -127,6 +128,7 @@ void syncDisplayTime();
 void showDisplayTime();
 String githubLatestTag();
 void performGithubUpdate();
+void githubNetTask(void *param);
 void restoreLastDisplay();
 String getChipID();
 void handleOTAUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final);
@@ -253,30 +255,13 @@ void loop()
     // Queued messages run natively on the sign - only schedules need checking
     checkSchedules();
 
-    // GitHub OTA + release checks run here, not inside the async web handler -
-    // a blocking TLS handshake inside the AsyncTCP task is unreliable
-    if (githubOtaPending)
+    // GitHub network work runs in a dedicated task - NOT inside the async web
+    // handler (unreliable TLS) and NOT in loop() (the multi-second TLS
+    // handshake + download can starve the task watchdog and drop the web UI)
+    if ((githubCheckPending || githubOtaPending) && !githubNetTaskRunning)
     {
-        githubOtaPending = false;
-        performGithubUpdate();
-    }
-
-    if (githubCheckPending)
-    {
-        githubCheckPending = false;
-        String tag = githubLatestTag();
-        if (tag.isEmpty())
-        {
-            githubCheckResult = "{\"error\":\"GitHub check failed: " + lastGithubError + "\"}";
-        }
-        else
-        {
-            String cur = tag;
-            if (cur.startsWith("v") || cur.startsWith("V"))
-                cur.remove(0, 1);
-            githubCheckResult = "{\"current\":\"" FW_VERSION "\",\"latest\":\"" + tag +
-                                "\",\"updateAvailable\":" + String(cur != FW_VERSION ? "true" : "false") + "}";
-        }
+        githubNetTaskRunning = true;
+        xTaskCreate(githubNetTask, "ghnet", 16384, NULL, 1, NULL);
     }
 
     if (rebootAtMs && millis() >= rebootAtMs)
@@ -2232,6 +2217,21 @@ void setupWebServer()
         doc["mac"] = WiFi.macAddress();
         doc["timezone"] = timeZone;
         doc["time"] = getLocalTimeString();
+        doc["free_heap"] = ESP.getFreeHeap();
+        doc["max_alloc"] = ESP.getMaxAllocHeap();
+        doc["psram_size"] = ESP.getPsramSize();
+        doc["psram_free"] = ESP.getFreePsram();
+        switch (esp_reset_reason()) {
+            case ESP_RST_POWERON:  doc["reset_reason"] = "poweron"; break;
+            case ESP_RST_SW:       doc["reset_reason"] = "software"; break;
+            case ESP_RST_PANIC:    doc["reset_reason"] = "panic"; break;
+            case ESP_RST_INT_WDT:  doc["reset_reason"] = "int_wdt"; break;
+            case ESP_RST_TASK_WDT: doc["reset_reason"] = "task_wdt"; break;
+            case ESP_RST_WDT:      doc["reset_reason"] = "other_wdt"; break;
+            case ESP_RST_BROWNOUT: doc["reset_reason"] = "brownout"; break;
+            case ESP_RST_SDIO:     doc["reset_reason"] = "sdio"; break;
+            default:               doc["reset_reason"] = "unknown"; break;
+        }
 
         String response;
         serializeJson(doc, response);
@@ -2737,6 +2737,38 @@ String githubLatestTag()
         return "";
     }
     return doc["tag_name"].as<String>();
+}
+
+// Dedicated task for all blocking GitHub network work (release checks and the
+// OTA download). loop() stays responsive and the task watchdog stays happy.
+void githubNetTask(void *param)
+{
+    if (githubCheckPending)
+    {
+        githubCheckPending = false;
+        String tag = githubLatestTag();
+        if (tag.isEmpty())
+        {
+            githubCheckResult = "{\"error\":\"GitHub check failed: " + lastGithubError + "\"}";
+        }
+        else
+        {
+            String cur = tag;
+            if (cur.startsWith("v") || cur.startsWith("V"))
+                cur.remove(0, 1);
+            githubCheckResult = "{\"current\":\"" FW_VERSION "\",\"latest\":\"" + tag +
+                                "\",\"updateAvailable\":" + String(cur != FW_VERSION ? "true" : "false") + "}";
+        }
+    }
+
+    if (githubOtaPending)
+    {
+        githubOtaPending = false;
+        performGithubUpdate();
+    }
+
+    githubNetTaskRunning = false;
+    vTaskDelete(NULL);
 }
 
 bool githubDownloadAndFlash()
