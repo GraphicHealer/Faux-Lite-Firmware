@@ -27,7 +27,7 @@
 #define SIGN_BOOT_DELAY_MS 7500
 
 // Firmware version - bump per release; used for GitHub update checks
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.1.0"
 #define GITHUB_REPO "GraphicHealer/Faux-Lite-Firmware"
 
 // Preferences storage
@@ -120,6 +120,7 @@ void blankDisplay();
 void wipeSign();
 void setDisplayTime(struct tm *t, bool mode24 = true);
 void syncDisplayTime();
+void showDisplayTime();
 String githubLatestTag();
 void performGithubUpdate();
 void restoreLastDisplay();
@@ -657,6 +658,11 @@ void setupWebServer()
                 <div id="rawStatus" class="status"></div>
             </form>
 
+            <hr>
+            <h2>Sign Clock</h2>
+            <button type="button" onclick="checkTime()">Check Time</button>
+            <div id="timeStatus" class="status"></div>
+
             <div class="settings-link">
                 <a href="/messages">Queues</a> |
                 <a href="/graphics">Graphics</a> |
@@ -819,6 +825,23 @@ void setupWebServer()
                 status.textContent = 'Error: ' + err.message;
             }
         });
+
+        async function checkTime() {
+            const status = document.getElementById('timeStatus');
+            try {
+                const response = await fetch('/api/time/show', { method: 'POST' });
+                if (response.ok) {
+                    status.className = 'status success';
+                    status.textContent = 'Showing sign clock...';
+                } else {
+                    status.className = 'status error';
+                    status.textContent = 'Failed to show clock';
+                }
+            } catch (err) {
+                status.className = 'status error';
+                status.textContent = 'Error: ' + err.message;
+            }
+        }
     </script>
 </body>
 </html>
@@ -2384,6 +2407,12 @@ void setupWebServer()
             setDisplayTime(&t, true);
             request->send(200, "application/json", "{\"status\":\"success\"}"); });
 
+    // Show the sign's internal clock briefly, then return to page A
+    server.on("/api/time/show", HTTP_POST, [](AsyncWebServerRequest *request)
+              {
+        showDisplayTime();
+        request->send(200, "application/json", "{\"status\":\"success\"}"); });
+
     // Check GitHub for a newer release
     server.on("/api/update/check", HTTP_POST, [](AsyncWebServerRequest *request)
               {
@@ -2606,6 +2635,16 @@ void setDisplayTime(struct tm *t, bool mode24)
     ProliteSerial.print(cmd);
     ProliteSerial.print("\r\n");
     Serial.printf("Set display time: %s\n", cmd);
+}
+
+void showDisplayTime()
+{
+    // Flash the sign's internal clock: page Z = <FT> TIME function held a few
+    // seconds with <FP> pauses, run twice, then chain back to page A (the
+    // queue page, or the blank page if nothing is running).
+    sendToProlite("<PZ><CC><FT><FP><FP>");
+    delay(100);
+    sendToProlite("<RPZ><02><RPA>");
 }
 
 String githubLatestTag()
