@@ -1,32 +1,35 @@
+<p align="center"><img src="icon.png" width="400" alt="Faux-Lite"></p>
+
 # Faux-Lite Firmware
 
-[![PlatformIO](https://img.shields.io/badge/PlatformIO-ESP32-orange.svg)](https://platformio.org/)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+WiFi-to-serial bridge firmware for **Pro-Lite ASCII-Series LED signs**
+(protocol v6.00), running on an ESP32.
 
-WiFi-to-Serial bridge firmware for Pro-Lite LED displays. Turn any ESP32 into a WiFi controller for your Pro-Lite ASCII-Series display with a modern web interface and REST API.
+Flash it, pick your WiFi in the captive portal, and you have a sign:
+`http://faux-lite.local` serves a web UI + REST API for messages,
+looping message queues, custom graphics, schedules, and OTA updates.
 
-## Features
+## Flashing
 
-- 🌐 **Web Interface** - Beautiful, mobile-responsive control panel
-- 📡 **REST API** - Full automation support
-- 🔄 **OTA Updates** - Upload new firmware wirelessly
-- 📱 **WiFi Manager** - Easy WiFi setup with captive portal
-- 💾 **Message Queues** - Up to 100 queues stored on the device, each looping multiple messages natively
-- ⏰ **Scheduling** - NTP-based scheduler starts queues at set times/days
-- 🔗 **Queue Chaining** - Run a queue N times, then automatically switch to another queue
-- 🎨 **Full Protocol Support** - All Pro-Lite colors, fonts, and animations
-- 🔊 **Beep Support** - Audible notifications
-- 📄 **26 Pages** - Store messages on pages A-Z
+1. Plug the ESP32 in over USB (tested on a Lolin S2 Mini).
+2. Open the **[web flasher](https://graphichealer.com/Faux-Lite-Firmware/flasher/)**
+   in Chrome/Edge → Connect → Install. No toolchain needed.
+3. On first boot the board starts an open AP **`Faux-Lite_XXXX`** —
+   join it, pick your WiFi in the portal, Connect.
+4. The sign shows a custom WiFi icon + SSID, then its IP. Browse to
+   `http://<ip>` (or `http://faux-lite.local`) and you're in.
 
-## Hardware Requirements
+The flasher always installs the latest release. Already running
+Faux-Lite? Update in place from **Settings → GitHub Update**, or let it
+auto-update daily at a time you pick (default midnight, off by default).
 
-- **ESP32 Board** (tested on Lolin S2 Mini)
-- **Pro-Lite ASCII-Series Display** (Version 6.00 protocol)
-- **3 wires** for serial connection
+### Manual
 
-📖 **New to building hardware projects?** Check out the [Complete Build Guide](docs/BUILD_GUIDE.md) for step-by-step instructions!
+```bash
+pio run --target upload   # requires PlatformIO
+```
 
-### Wiring
+## Wiring
 
 ```
 ESP32          Pro-Lite Display
@@ -36,226 +39,96 @@ GPIO 21 (RX) → TX
 GND          → GND
 ```
 
-## Installation
+📖 New to building hardware projects? See the
+[Complete Build Guide](docs/BUILD_GUIDE.md).
 
-### Prerequisites
+## What it does
 
-- [PlatformIO](https://platformio.org/) installed
-- USB cable to connect ESP32
+- **Web UI** — main page for one-shot messages + raw protocol commands,
+  with a built-in protocol cheat sheet
+- **Queues** (`/messages`) — up to 100 named queues stored on the ESP32's
+  flash; a queue is compiled onto sign page A only when run, so sign
+  memory stays free. Messages are sequenced and looped by the sign
+  itself — per-message pause via `<FP>` tags, run a queue N times then
+  chain into another, scheduled start times (NTP), run-on-boot
+- **Graphics builder** (`/graphics`) — paint an 18×7 bitmap in the
+  browser (B/R/G/Y), upload it to any graphic block live, import/export
+  the raw 126-char format
+- **Settings** (`/settings`) — sign ID, baud rate, timezone, AP-only
+  mode, start-blank, OTA upload, GitHub update + auto-update schedule,
+  WiFi reset
+- **Time sync** — pulls NTP at boot and sets the sign's internal clock;
+  falls back to the ESP32's own clock when offline
 
-### Build and Flash
+## API sketch
 
-1. Clone this repository:
-   ```bash
-   git clone https://github.com/GraphicHealer/Faux-Lite-Firmware.git
-   cd Faux-Lite-Firmware
-   ```
-
-2. Build and upload:
-   ```bash
-   pio run --target upload
-   ```
-
-3. Monitor serial output (optional):
-   ```bash
-   pio device monitor
-   ```
-
-## First-Time Setup
-
-1. **Power on** the ESP32
-2. **Connect** to WiFi network `Faux-Lite_XXXX` (XXXX = chip ID)
-3. **Captive portal** opens automatically
-4. **Select** your WiFi network and enter password
-5. **Device restarts** and connects to your network
-6. **Find IP** in serial monitor or check your router
-7. **Open browser** to `http://<device-ip>`
-
-## Web Interface
-
-### Main Page
-
-- **Send Message**: Choose page, text, color, font, and animation
-- **Switch to Page**: Checkbox to display message immediately (checked by default)
-- **Send Raw Command**: Direct Pro-Lite protocol commands
-- **Protocol Guide**: Built-in reference for all commands
-
-### Message Queues (`/messages`)
-
-- Create up to 100 named queues, stored on the device's flash (LittleFS)
-- A queue is compiled onto sign page A only when run - sign memory stays free
-- Messages in a queue are sequenced and looped by the sign itself - no software timing
-- Per-message pause via `<FP>` tags (~2 seconds each)
-- Run a queue a set number of times, then automatically switch to another queue
-- Schedule queues to start at set times on selected days (NTP-based)
-- Run-on-boot queue selection
-- Test individual messages
-- Edit and delete queue items
-
-### Settings (`/settings`)
-
-- **Sign ID**: Change device ID (01-99, default: 01)
-- **Baud Rate**: Adjust serial speed (default: 9600)
-- **Start Blank**: Clear display on boot
-- **AP-Only Mode**: Run without WiFi connection
-- **Timezone**: Set timezone for queue scheduling (NTP)
-- **OTA Update**: Upload new firmware wirelessly
-- **WiFi Reset**: Clear saved WiFi credentials
-
-## REST API
-
-### Send Command
-
-```bash
-curl -X POST http://<device-ip>/api/send \
-  -H "Content-Type: application/json" \
-  -d '{"command":"<PA><CH><SA>Hello World "}'
+```
+POST /api/send                 {"command":"<PA><CH><SA>Hello"}
+GET/POST /api/messages         queues + schedules (see below)
+POST /api/loop/start?queue=0   run a queue   ·   /api/loop/stop
+GET/POST /api/graphics         list / upload graphic blocks
+POST /api/time                 sync sign clock — NTP, or {"time": "YYYY-MM-DD HH:MM:SS"}
+POST /api/update/check         is a newer GitHub release out?
+POST /api/update/github        download + flash it, reboot
+POST /api/settings  /api/ota  /api/reboot  /api/wipe-sign
+GET  /api/info                 device, version, network info
 ```
 
-### Get Device Info
-
-```bash
-curl http://<device-ip>/api/info
-```
-
-Response:
-```json
-{
-  "device": "faux-lite",
-  "version": "1.0",
-  "chip_id": "XXXX",
-  "sign_id": "01",
-  "baud_rate": 9600,
-  "ip": "192.168.1.100",
-  "mac": "AA:BB:CC:DD:EE:FF"
-}
-```
-
-### Message Queue API
-
-**Get Queues & Schedules:**
-```bash
-curl http://<device-ip>/api/messages
-```
-
-**Update Queues & Schedules:**
-
-Queues are stored on the device's flash and compiled onto sign page A only when run.
-A message `command` is a *segment* on that page (function/color/font + text, without
-a `<Px>` page tag). `duration` is the pause in seconds after the message, converted to
-`<FP>` tags (~2 seconds each). Set `runTimes` > 0 with `nextQueue` to loop a queue N
-times then switch to another queue (the target is written to page B and the run
-command emits `<RPA><NN><RPB>`). `days` is a bitmask with bit 0 = Sunday through
-bit 6 = Saturday.
+A queue message's `command` is a *segment* — function/color/font tags +
+text, no `<Px>` page tag. `duration` becomes `<FP>` pauses (~2s each).
+`days` is a bitmask, bit 0 = Sunday … bit 6 = Saturday.
 
 ```bash
 curl -X POST http://<device-ip>/api/messages \
   -H "Content-Type: application/json" \
-  -d '{"queues":[{"name":"Show","runTimes":0,"nextQueue":-1,"messages":[{"command":"<FB><CC><SJ>Hello World","duration":0},{"command":"<FB><CL>Second Message:","duration":2},{"command":"<FS><CG>Scrolling Text","duration":2}]}],"schedules":[{"queue":0,"hour":18,"minute":0,"days":127,"enabled":true}],"bootQueue":0}'
+  -d '{"queues":[{"name":"Show","runTimes":0,"nextQueue":-1,"messages":[{"command":"<FB><CC><SJ>Hello World","duration":0},{"command":"<FS><CG>Scrolling Text","duration":2}]}],"schedules":[{"queue":0,"hour":18,"minute":0,"days":127,"enabled":true}],"bootQueue":0}'
 ```
 
-**Start/Stop Queue:**
-```bash
-curl -X POST "http://<device-ip>/api/loop/start?queue=0"
-curl -X POST http://<device-ip>/api/loop/stop
-```
+## Pro-Lite protocol in 10 seconds
 
-## Pro-Lite Protocol Quick Reference
-
-### Basic Structure
-```
-<ID##><Command>
-```
-Where `##` is sign ID (default: 01)
-
-### Common Commands
-
-- **Pages**: `<PA>` to `<PZ>` - Select page A-Z
-- **Colors**: `<CA>` Dim Red, `<CB>` Red, `<CH>` Bright Yellow, etc.
-- **Fonts**: `<SA>` Normal, `<SB>` Bold, `<SC>` Italic, etc.
-- **Animations**: `<FA>` Auto, `<FB>` Open, `<FQ>` Appear, etc.
-- **Run Page**: `<RPx>` - Display page x
-- **Beep**: `<FB>` - Audible beep
-- **Pause**: `<FP>` - Holds the preceding text for ~2 seconds
-
-### Multiple Messages Per Page
-
-A single page can hold multiple messages - each `<F?>` tag starts a new one,
-and the sign sequences through them automatically when the page runs:
+Commands are wrapped in an ID tag: `<ID01><PA><CH><SA>Hello` writes
+"Hello" to page A in bright yellow, normal font. Pages A–Z hold
+messages; `<RPx>` runs one. A single page can chain multiple messages —
+each `<F?>` tag starts a new segment and the sign sequences through
+them:
 
 ```
-<ID01><PA><FB><CC><SJ>Hello World<FP><FB><CL>Second Message:<FP><FP><FS><CC>Scrolling Text<FP>
+<ID01><PA><FB><CC><SJ>Hello World<FP><FS><CC>Scrolling Text<FP>
 ```
 
-Full protocol reference available in the web interface.
+The full **TruColor II v6.00 protocol PDF** ships in
+[docs/](docs/Protocols_TruColorII_6.0.pdf) and the same reference is
+built into the web UI.
 
-### Complete Protocol Documentation
+## Releases & self-update
 
-For the complete Pro-Lite ASCII-Series Version 6.00 protocol specification, see the [official protocol PDF](docs/Protocols_TruColorII_6.0.pdf) included in this repository. This comprehensive document covers:
+Every GitHub release builds `firmware.bin` (OTA) and a merged
+`faux-lite-installer.bin` (offset-0 image for the web flasher). The
+firmware can check `releases/latest` itself and stream the new bin
+straight into flash — one click in settings, or on a daily schedule.
 
-- All color codes and combinations
-- Font styles and sizes
-- Animation and transition effects
-- Page management and chaining
-- Time/date display functions
-- Graphics and special characters
-- Advanced features like counters and timers
-- Serial communication specifications
+## Home Assistant
 
-The PDF is the authoritative reference for all available commands and their exact syntax.
-
-## OTA Updates
-
-1. Build new firmware:
-   ```bash
-   pio run
-   ```
-
-2. Locate firmware file:
-   ```
-   .pio/build/esp32dev/firmware.bin
-   ```
-
-3. Upload via web interface:
-   - Navigate to `http://<device-ip>/settings`
-   - Scroll to "OTA Firmware Update"
-   - Select `firmware.bin`
-   - Click "Upload Firmware"
-   - Wait for upload and automatic restart
-
-## Home Assistant Integration
-
-Looking for Home Assistant integration? Check out the [Faux-Lite Display HACS Integration](https://github.com/GraphicHealer/Faux-Lite-Addon) for full Home Assistant support with service calls, entities, and automations.
+There's a dedicated [Faux-Lite HACS
+integration](https://github.com/GraphicHealer/Faux-Lite-Addon) with
+entities, service calls, and automations.
 
 ## Troubleshooting
 
-**Device won't connect to WiFi:**
-- Reset WiFi via settings page or hold reset button
-- Check WiFi credentials
-- Ensure 2.4GHz network (ESP32 doesn't support 5GHz)
-
-**Display not responding:**
-- Check wiring connections
-- Verify baud rate matches display (default: 9600)
-- Check sign ID matches display configuration
-
-**OTA upload fails:**
-- Ensure stable WiFi connection
-- Try smaller firmware file
-- Power cycle device and retry
-
-## License
-
-MIT License - See LICENSE file for details
+| Symptom | Fix |
+|---|---|
+| Won't join WiFi | Reset WiFi in settings; needs 2.4GHz (no 5GHz on ESP32) |
+| Display ignores commands | Check TX/RX wiring, baud rate (default 9600), sign ID |
+| OTA upload fails | Stable WiFi, power cycle, retry |
 
 ## Credits
 
-Built with:
-- [PlatformIO](https://platformio.org/)
-- [WiFiManager](https://github.com/tzapu/WiFiManager)
-- [ESPAsyncWebServer](https://github.com/me-no-dev/ESPAsyncWebServer)
-- [ArduinoJson](https://arduinojson.org/)
+Built with [PlatformIO](https://platformio.org/),
+[WiFiManager](https://github.com/tzapu/WiFiManager),
+[ESP32Async's ESPAsyncWebServer](https://github.com/ESP32Async/ESPAsyncWebServer),
+and [ArduinoJson](https://arduinojson.org/). Web flasher is
+[esp-web-tools](https://esphome.github.io/esp-web-tools/).
 
-## Acknowledgments
+## License
 
-This project was developed with the assistance of Cascade AI (Windsurf IDE).
+MIT — see [LICENSE](LICENSE).
